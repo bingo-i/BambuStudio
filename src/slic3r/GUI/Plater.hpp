@@ -832,7 +832,7 @@ public:
     void show_seqprintinfo_notification(bool has_error = false);
     void search(bool plater_is_active, Preset::Type  type, wxWindow *tag, TextInput *etag, wxWindow *stag);
     void mirror(Axis axis);
-    void split_object(ModelObject *mo = nullptr, bool ignore_warning = false);
+    void split_object(ModelObject *mo = nullptr, bool ignore_warning = false, bool auto_drop = true);
     // While set, prepare-side object removals are treated as internal restructuring (split / merge) and
     // are NOT propagated as deletes to the independent assembly model (m_assemble_model).
     void set_suppress_assemble_delete_propagation(bool suppress);

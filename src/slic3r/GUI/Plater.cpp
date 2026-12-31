@@ -10756,7 +10756,7 @@ public:
     using LoadProgressCallback = std::function<bool(int, const wxString&)>;
     std::vector<size_t> load_files(const std::vector<fs::path>& input_files, LoadStrategy strategy, bool ask_multi = false);
     std::vector<size_t> load_model_objects(const ModelObjectPtrs& model_objects, bool allow_negative_z = false,
-                                           bool split_object = false, LoadProgressCallback progress_callback = {});
+                                           bool split_object = false, LoadProgressCallback progress_callback = {}, bool auto_drop = true);
 
     struct TextureImportResult {
         Slic3r::PaintedMesh               painted;
@@ -10827,7 +10827,7 @@ public:
     void align_selection_z_min();
     void align_selection_z_center();
     void mirror(Axis axis);
-    void split_object(ModelObject *mo = nullptr, bool ignore_warning = false);
+    void split_object(ModelObject *mo = nullptr, bool ignore_warning = false, bool auto_drop = true);
     void split_volume(bool ignore_warning = false);
     // While set, prepare-side object removals are treated as internal restructuring (split / merge) and
     // are NOT propagated as deletes to the independent assembly model (m_assemble_model).
@@ -13773,14 +13773,29 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
     if (new_model != nullptr && new_model->objects.size() > 1) {
         //BBS do not popup this dialog
 
+        bool new_model_auto_drop  = true;
+        int  single_object_answer = false;
         if (ask_multi) {
-            MessageDialog msg_dlg(q, _L("Load these files as a single object with multiple parts?\n"), _L("Object with multiple parts was detected"),
-                                  wxICON_WARNING | wxYES | wxNO);
-            if (msg_dlg.ShowModal() == wxID_YES) { new_model->convert_multipart_object(filaments_cnt); }
+            RichMessageDialog dlg(q, _L("Load these files as a single object with multiple parts?\n"), _L("Object with multiple parts was detected"),
+                                  wxICON_QUESTION | wxYES_NO);
+
+            dlg.ShowCheckBox(_L("Auto-Drop"), true);
+            single_object_answer = dlg.ShowModal();
+
+            if (dlg.IsCheckBoxChecked() == false)
+                new_model_auto_drop = false;
+
+            // 공중 유지(auto_drop 해제)면 상대 위치를 보존하기 위해 적재 후 분할한다 (OrcaSlicer#11801 백포트)
+            if (single_object_answer == wxID_YES || new_model_auto_drop == false)
+                new_model->convert_multipart_object(filaments_cnt);
         }
 
-        auto loaded_idxs = load_model_objects(new_model->objects);
+        auto loaded_idxs = load_model_objects(new_model->objects, false, false, {}, new_model_auto_drop);
         obj_idxs.insert(obj_idxs.end(), loaded_idxs.begin(), loaded_idxs.end());
+
+        if (single_object_answer == wxID_NO && new_model_auto_drop == false) {
+            split_object(model.objects[loaded_idxs[0]], false, new_model_auto_drop);
+        }
         if (import_obj_or_stl) {
             for (int i = 0; i < loaded_idxs.size(); i++) {
                 q->model().set_assembly_pos(q->model().objects[q->model().objects.size() - 1 - i]);
@@ -13927,7 +13942,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
  #define AUTOPLACEMENT_ON_LOAD
 
 std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs& model_objects, bool allow_negative_z,
-                                                     bool split_object, LoadProgressCallback progress_callback)
+                                                     bool split_object, LoadProgressCallback progress_callback, bool auto_drop)
 {
     PERF_TRACE("load_model_objects");
     const Vec3d bed_size = Slic3r::to_3d(this->bed.build_volume().bounding_volume2d().size(), 1.0) - 2.0 * Vec3d::Ones();
@@ -13999,7 +14014,20 @@ std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs& mode
             }
         }
 
-        object->ensure_on_bed(allow_negative_z);
+        if (!auto_drop) {
+            for (size_t i = 0; i < object->instances.size(); ++i) {
+                ModelInstance* instance  = object->instances[i];
+                instance->auto_drop = auto_drop;
+            }
+
+            // 베드 아래로 내려간 경우에만 베드 위로 올린다 (공중 배치는 유지)
+            double dist_to_bed = std::min(object->get_min_z(), double(0));
+            object->translate_instances(Vec3d(0, 0, -dist_to_bed));
+        }
+        else {
+            object->ensure_on_bed(allow_negative_z);
+        }
+
         if (!update_load_progress(35, _L("Placing model on the bed...")))
             return obj_idxs;
         if (!split_object) {
@@ -15198,7 +15226,7 @@ void Plater::find_new_position(const ModelInstancePtrs &instances)
         m.apply();
 }
 
-void Plater::priv::split_object(ModelObject *mo, bool ignore_warning)
+void Plater::priv::split_object(ModelObject *mo, bool ignore_warning, bool auto_drop)
 {
     if (mo == nullptr) {
         int obj_idx = get_selected_object_idx();
@@ -15244,6 +15272,22 @@ void Plater::priv::split_object(ModelObject *mo, bool ignore_warning)
 
         Plater::TakeSnapshot snapshot(q, "Split to Objects");
 
+        // OrcaSlicer#11801 백포트: 공중 부품이 있으면 auto_drop 해제 여부를 묻고, 해제 시 상대 Z를 보존한다
+        auto is_atleast_one_floating = [new_objects]() {
+            for (ModelObject* new_object : new_objects) {
+                if (new_object->get_instance_min_z(0) >= SINKING_MIN_Z_THRESHOLD)
+                    return true;
+            }
+            return false;
+        };
+        bool split_auto_drop = auto_drop;
+        if (current_model_object->instances[0]->auto_drop && is_atleast_one_floating()) {
+            MessageDialog dlg(q, _L("Disable Auto-Drop to preserve z positioning?\n"),
+                              _L("Object with floating parts was detected"), wxICON_QUESTION | wxYES_NO);
+            if (dlg.ShowModal() == wxID_YES)
+                split_auto_drop = false;
+        }
+
         // split removes the original prepare object and re-adds the per-volume products. That internal
         // remove must not propagate as a delete to the assembly model: the products keep the source
         // part_guid (see ModelObject::split), so the assembly view keeps referencing the same parts.
@@ -15256,7 +15300,9 @@ void Plater::priv::split_object(ModelObject *mo, bool ignore_warning)
         // load all model objects at once, otherwise the plate would be rearranged after each one
         // causing original positions not to be kept
         //BBS: set split_object to true to avoid re-compute assemble matrix
-        std::vector<size_t> idxs = load_model_objects(new_objects, false, true);
+        std::vector<size_t> idxs = load_model_objects(new_objects, false, true, {}, split_auto_drop);
+
+        wxGetApp().plater()->get_view3D_canvas3D()->update_instance_printable_state_for_objects(idxs);
 
         // select newly added objects
         for (size_t idx : idxs)
@@ -31064,7 +31110,7 @@ void Plater::show_seqprintinfo_notification(bool has_error)
     }
 }
 void Plater::mirror(Axis axis)      { p->mirror(axis); }
-void Plater::split_object(ModelObject *mo, bool ignore_warning) { p->split_object(mo, ignore_warning); }
+void Plater::split_object(ModelObject *mo, bool ignore_warning, bool auto_drop) { p->split_object(mo, ignore_warning, auto_drop); }
 void Plater::set_suppress_assemble_delete_propagation(bool suppress) { p->set_suppress_assemble_delete_propagation(suppress); }
 void Plater::ensure_model_object_volume_assemble_initialized(ModelObject *object)
 {

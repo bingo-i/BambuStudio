@@ -1912,8 +1912,15 @@ void ModelObject::ensure_on_bed(bool allow_negative_z)
     else
         z_offset = -get_min_z();
 
-    if (z_offset != 0.0)
-        translate_instances(z_offset * Vec3d::UnitZ());
+    if (z_offset != 0.0) {
+        // OrcaSlicer#11801 백포트: auto_drop이 꺼진 인스턴스는 베드 낙하에서 제외한다
+        for (size_t i = 0; i < instances.size(); ++i) {
+            if (!instances[i]->auto_drop)
+                continue;
+
+            translate_instance(i, z_offset * Vec3d::UnitZ());
+        }
+    }
 }
 
 void ModelObject::translate_instances(const Vec3d& vector)

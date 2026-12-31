@@ -1,0 +1,61 @@
+name: kkoo AppImage (Auto Drop patch)
+
+# kkoo-bambu 전용: OrcaSlicer #11801(per-object Auto Drop 토글) 백포트가 적용된
+# BambuStudio v02.09.02.65 AppImage(ubuntu 24.04)를 빌드해 Release 에셋으로 게시한다.
+# kkoo-bambu 이미지 빌드가 이 에셋 URL을 DOWNLOAD_URL로 사용한다.
+# 업스트림 master는 건드리지 않고 이 브랜치(kkoo/auto-drop-*)에서만 빌드한다.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'kkoo/auto-drop-*'
+    paths:
+      - 'src/**'
+      - 'deps/**'
+      - 'version.inc'
+      - '.github/workflows/kkoo-appimage.yml'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build:
+    name: Build AppImage
+    uses: ./.github/workflows/build_check_cache.yml
+    with:
+      os: ubuntu-24.04
+    secrets: inherit
+
+  release:
+    name: Publish AppImage
+    needs: [build]
+    runs-on: ubuntu-latest
+    env:
+      VER: V02.09.02.65
+    steps:
+      - name: Download AppImage artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh run download "${{ github.run_id }}" -R "${{ github.repository }}" -n "BambuStudio_ubuntu-24.04_${VER}" -D dist
+          ls -l dist
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SRC="dist/Bambu_Studio_ubuntu-24.04_${VER}.AppImage"
+          ASSET="BambuStudio_ubuntu24.04-kkoo-autodrop-${VER}.AppImage"
+          cp "${SRC}" "dist/${ASSET}"
+          TAG="kkoo-autodrop-${VER}"
+          if gh release view "${TAG}" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" -R "${{ github.repository }}" "dist/${ASSET}" --clobber
+          else
+            gh release create "${TAG}" -R "${{ github.repository }}" "dist/${ASSET}" \
+              --title "kkoo Auto-Drop ${VER}" \
+              --notes "OrcaSlicer #11801 백포트(per-object Auto Drop 토글)가 적용된 BambuStudio ${VER} AppImage (ubuntu 24.04). kkoo-bambu 전용 빌드."
+          fi

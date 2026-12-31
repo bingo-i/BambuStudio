@@ -284,6 +284,10 @@ private:
 
     mutable GLModel m_bounding_box_model;
     mutable GLModel m_sidebar_layers_hints_model;
+    // kkoo/OrcaSlicer#11801 백포트: auto_drop 해제 시 선택 박스 하단에 그리는 화살표
+    mutable GLModel m_auto_drop_hint_model;
+    mutable BoundingBoxf3 m_auto_drop_hint_box;
+    mutable bool m_auto_drop_hint_valid{ false };
 public:
     Selection();
 
@@ -333,6 +337,8 @@ public:
     void center();
     void center_plate(const int plate_idx);
     void set_printable(bool printable);
+    bool get_auto_drop() const;
+    void set_auto_drop(bool enabled);
 
     void add_all();
     void remove_all();

@@ -662,11 +662,9 @@ void Selection::set_printable(bool printable)
         return;
 
     std::set<std::pair<int, int>> instances_idxs;
-    for (ObjectIdxsToInstanceIdxsMap::iterator obj_it = m_cache.content.begin(); obj_it != m_cache.content.end(); ++obj_it)
-    {
-        for (InstanceIdxsList::reverse_iterator inst_it = obj_it->second.rbegin(); inst_it != obj_it->second.rend(); ++inst_it)
-        {
-            instances_idxs.insert(std::make_pair(obj_it->first, *inst_it));
+    for (const auto& [obj_idx, inst_list] : m_cache.content) {
+        for (int inst_idx : inst_list) {
+            instances_idxs.insert({obj_idx, inst_idx});
         }
     }
 
@@ -674,15 +672,66 @@ void Selection::set_printable(bool printable)
     wxGetApp().plater()->take_snapshot(snapshot_text);
 
     // set printable value for all instances in object
-    for (const std::pair<int, int>& i : instances_idxs)
+    for (const auto& [obj_idx, inst_idx] : instances_idxs)
     {
-        ModelObject* object = m_model->objects[i.first];
+        ModelObject* object = m_model->objects[obj_idx];
         for (auto inst : object->instances)
             inst->printable = printable;
-        wxGetApp().obj_list()->update_printable_state(i.first, i.second);
+        wxGetApp().obj_list()->update_printable_state(obj_idx, inst_idx);
 
         //update printable state on canvas
-        wxGetApp().plater()->canvas3D()->update_instance_printable_state_for_object((size_t)i.first);
+        wxGetApp().plater()->canvas3D()->update_instance_printable_state_for_object((size_t) obj_idx);
+    }
+
+    // update scene
+    wxGetApp().plater()->update();
+}
+
+bool Selection::get_auto_drop() const {
+    if (!m_valid)
+        return true;
+
+    std::set<std::pair<int, int>> instances_idxs;
+    for (const auto& [obj_idx, inst_list] : m_cache.content) {
+        for (int inst_idx : inst_list) {
+            instances_idxs.insert({obj_idx, inst_idx});
+        }
+    }
+
+    // return false, if one of the instances in the selection has auto_drop disabled, otherwise return true
+    for (const auto& [obj_idx, inst_idx] : instances_idxs) {
+        ModelObject* object = m_model->objects[obj_idx];
+        for (const auto* inst : object->instances) {
+            if (!inst->auto_drop) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+void Selection::set_auto_drop(bool enabled)
+{
+    if (!m_valid)
+        return;
+
+    std::set<std::pair<int, int>> instances_idxs;
+    for (const auto& [obj_idx, inst_list] : m_cache.content) {
+        for (int inst_idx : inst_list) {
+            instances_idxs.insert({obj_idx, inst_idx});
+        }
+    }
+
+    std::string snapshot_text = (boost::format("%1%") % (enabled ? "Set Selection Auto-Drop Enabled" : "Set Selection Auto-Drop Disabled")).str();
+    wxGetApp().plater()->take_snapshot(snapshot_text);
+
+    // set auto_drop value for all instances in object
+    for (const auto& [obj_idx, inst_idx] : instances_idxs) {
+        ModelObject* object = m_model->objects[obj_idx];
+        for (auto* inst : object->instances) {
+            inst->auto_drop = enabled;
+        }
     }
 
     // update scene
@@ -1893,7 +1942,6 @@ void Selection::scale_and_translate(const Vec3d &scale, const Vec3d &world_trans
         synchronize_unselected_volumes();
 #endif // !DISABLE_INSTANCES_SYNCH
 
-    ensure_on_bed();
     set_bounding_boxes_dirty();
     if (wxGetApp().plater()->canvas3D()->get_canvas_type() != ECanvasType::CanvasAssembleView) {
         wxGetApp().plater()->canvas3D()->requires_check_outside_state();
@@ -1904,7 +1952,6 @@ void Selection::mirror(Axis axis, TransformationType transformation_type)
 {
     const Vec3d mirror((axis == X) ? -1.0 : 1.0, (axis == Y) ? -1.0 : 1.0, (axis == Z) ? -1.0 : 1.0);
     scale_and_translate(mirror, Vec3d::Zero(), transformation_type);
-
 }
 
 void Selection::translate(unsigned int object_idx, const Vec3d& displacement)
@@ -2874,6 +2921,50 @@ void Selection::render_bounding_box(const BoundingBoxf3& box, float* color) cons
     m_bounding_box_model.set_color({ color[0], color[1], color[2], 1.0f});
     m_bounding_box_model.render_geometry();
 
+    // kkoo/OrcaSlicer#11801 백포트: auto_drop 해제 시 선택 박스 하단 네 모서리에 아래 방향 화살표를 그린다
+    if (!get_auto_drop()) {
+        if (!m_auto_drop_hint_valid || (m_auto_drop_hint_box.min - box.min).norm() > 1e-6 || (m_auto_drop_hint_box.max - box.max).norm() > 1e-6) {
+            m_auto_drop_hint_box   = box;
+            m_auto_drop_hint_valid = true;
+
+            GLModel::Geometry hint;
+            hint.format.type          = GLModel::PrimitiveType::Lines;
+            hint.format.vertex_layout = GLModel::Geometry::EVertexLayout::P3;
+
+            const float visual_scale = m_scale_factor;
+            const float head_s       = 2.0f * visual_scale; // 화살촉 폭
+            const float z_gap        = 1.0f * visual_scale; // 박스와 화살표 끝 사이 간격
+            const float arrow_h      = 5.0f * visual_scale; // 화살대 길이
+            const Vec3f corners[4]   = { { b_min.x(), b_min.y(), b_min.z() },
+                                         { b_max.x(), b_min.y(), b_min.z() },
+                                         { b_max.x(), b_max.y(), b_min.z() },
+                                         { b_min.x(), b_max.y(), b_min.z() } };
+
+            for (const Vec3f& pt : corners) {
+                const Vec3f tip  = { pt.x(), pt.y(), pt.z() - z_gap };
+                const Vec3f base = { pt.x(), pt.y(), tip.z() - arrow_h };
+                const float dirX = (pt.x() == b_min.x()) ? head_s : -head_s;
+                const float dirY = (pt.y() == b_min.y()) ? head_s : -head_s;
+
+                unsigned int v0 = (unsigned int)hint.vertices_count();
+                hint.add_vertex(base);
+                hint.add_vertex(tip);
+                hint.add_vertex(Vec3f(tip.x() + dirX, tip.y(), tip.z() - head_s));
+                hint.add_vertex(Vec3f(tip.x(), tip.y() + dirY, tip.z() - head_s));
+
+                hint.add_line(v0, v0 + 1);
+                hint.add_line(v0 + 1, v0 + 2);
+                hint.add_line(v0 + 1, v0 + 3);
+            }
+
+            m_auto_drop_hint_model.init_from(std::move(hint));
+        }
+
+        p_flat_shader->set_uniform("view_model_matrix", view_matrix);
+        m_auto_drop_hint_model.set_color({ color[0], color[1], color[2], 1.0f });
+        m_auto_drop_hint_model.render_geometry();
+    }
+
     wxGetApp().unbind_shader();
 }
 
@@ -3265,7 +3356,8 @@ void Selection::synchronize_unselected_instances(SyncRotationType sync_rotation_
                 // z only rotation -> synch instance z
                 // The X,Y rotations should be synchronized from start to end of the rotation.
                 assert(is_rotation_xy_synchronized(rotation, v->get_instance_rotation()));
-                if (wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology() != ptSLA)
+                bool should_synchronize_z = m_model->objects[v->object_idx()]->instances[v->instance_idx()]->auto_drop == false;
+                if (should_synchronize_z && wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology() != ptSLA)
                     v->set_instance_offset(Z, volume->get_instance_offset().z());
                 break;
             }
@@ -3325,17 +3417,29 @@ void Selection::ensure_on_bed()
     InstancesToZMap instances_min_z;
 
     for (size_t i = 0; i < m_volumes->size(); ++i) {
-        GLVolume* volume = (*m_volumes)[i];
-        if (!volume->is_wipe_tower && !volume->is_modifier &&
-            std::find(m_cache.sinking_volumes.begin(), m_cache.sinking_volumes.end(), i) == m_cache.sinking_volumes.end()) {
-            const double min_z = volume->transformed_convex_hull_bounding_box().min.z();
-            std::pair<int, int> instance = std::make_pair(volume->object_idx(), volume->instance_idx());
-            InstancesToZMap::iterator it = instances_min_z.find(instance);
-            if (it == instances_min_z.end())
-                it = instances_min_z.insert(InstancesToZMap::value_type(instance, DBL_MAX)).first;
+        GLVolume* volume    = (*m_volumes)[i];
+        // kkoo: 와이프 타워 볼륨(object_idx 1000+) 등 비객체 볼륨은 건너뛴다
+        if (volume->object_idx() < 0 || volume->object_idx() >= (int)m_model->objects.size())
+            continue;
 
-            it->second = std::min(it->second, min_z);
+        ModelObject*   mo   = m_model->objects[volume->object_idx()];
+        ModelInstance* mi   = mo->instances[volume->instance_idx()];
+
+        if (mi->auto_drop == false
+            || volume->is_wipe_tower 
+            || volume->is_modifier 
+            || std::find(m_cache.sinking_volumes.begin(), m_cache.sinking_volumes.end(), i) != m_cache.sinking_volumes.end()) 
+        {
+            continue;
         }
+
+        const double min_z = volume->transformed_convex_hull_bounding_box().min.z();
+        std::pair<int, int> instance = std::make_pair(volume->object_idx(), volume->instance_idx());
+        InstancesToZMap::iterator it = instances_min_z.find(instance);
+        if (it == instances_min_z.end())
+            it = instances_min_z.insert(InstancesToZMap::value_type(instance, DBL_MAX)).first;
+
+        it->second = std::min(it->second, min_z);
     }
 
     for (GLVolume* volume : *m_volumes) {
