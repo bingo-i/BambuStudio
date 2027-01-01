@@ -1043,13 +1043,19 @@ std::string fix_slicing_errors(PrintObject* object, LayerPtrs &layers, const std
     if(is_replaced)
         error_msg = L("Empty layers around bottom are replaced by nearest normal layers.");
 
-    // remove empty layers from bottom
-    while (! layers.empty() && (layers.front()->lslices.empty() || layers.front()->empty())) {
-        delete layers.front();
-        layers.erase(layers.begin());
-        layers.front()->lower_layer = nullptr;
-        for (size_t i = 0; i < layers.size(); ++ i)
-            layers[i]->set_id(layers[i]->id() - 1);
+    // kkoo: 서포트가 켜져 있으면 바닥의 빈 레이어를 남긴다.
+    // 부양 객체 밑면이 레이어 0이 되면 서포트 오버행 감지가 layer 0을 스킵해(베드 접촉 가정)
+    // 서포트가 생성되지 않는다. 빈 레이어를 아래에 둬야 밑면이 layer_id > 0 오버행으로 잡힌다.
+    // OrcaSlicer 2.5.5는 fix_slicing_errors 비활성으로 같은 상태를 유지한다.
+    if (! object->config().enable_support.value) {
+        // remove empty layers from bottom
+        while (! layers.empty() && (layers.front()->lslices.empty() || layers.front()->empty())) {
+            delete layers.front();
+            layers.erase(layers.begin());
+            layers.front()->lower_layer = nullptr;
+            for (size_t i = 0; i < layers.size(); ++ i)
+                layers[i]->set_id(layers[i]->id() - 1);
+        }
     }
 
     //BBS
